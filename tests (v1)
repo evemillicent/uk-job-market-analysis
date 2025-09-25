@@ -1,0 +1,337 @@
+
+# context: UK macro analysis, labour market - advanced econometrics, forecasting data
+# code pipeline (OLS, rolling, structural break (Chow), VAR, SARIMAX, RandomForest)
+# instructions: assumes macroukemployment.xlsx Sheet1 with headers: 'Date gdp total pay regular pay vacancies unemployment' from a1 to f1 xlsx
+
+# imports and libraries
+
+import warnings
+warnings.filterwarnings("ignore")
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+# statsmodels, sklearn
+import statsmodels.api as sm
+import statsmodels.tsa.api as tsa
+from statsmodels.tsa.stattools import adfuller, kpss
+from statsmodels.tsa.vector_ar.var_model import VAR
+from statsmodels.tsa.statespace.sarimax import SARIMAX
+from statsmodels.stats.diagnostic import acorr_ljungbox
+
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.metrics import mean_squared_error
+from sklearn.preprocessing import StandardScaler, PolynomialFeatures
+
+# for date plotting
+import matplotlib.dates as mdates
+
+# load
+file = 'macroukemployment.xlsx'
+df = pd.read_excel(file, sheet_name='Sheet1')
+
+# ensures correct column names and case-sensitivity
+expected = ['Date','gdp','total pay','regular pay','vacancies','unemployment']
+assert all([c in df.columns for c in expected]), f"Your sheet must contain these columns exactly: {expected}"
+
+# date and sort
+df['Date'] = pd.to_datetime(df['Date'], dayfirst=True)
+df = df.sort_values('Date').set_index('Date')
+
+# scale vacancies and unemployment from '000s to counts
+df['vacancies'] = pd.to_numeric(df['vacancies'], errors='coerce') * 1000
+df['unemployment'] = pd.to_numeric(df['unemployment'], errors='coerce') * 1000
+
+# ensure numeric for other series
+df['gdp'] = pd.to_numeric(df['gdp'], errors='coerce')
+df['regular pay'] = pd.to_numeric(df['regular pay'], errors='coerce')
+df['total pay'] = pd.to_numeric(df['total pay'], errors='coerce')
+
+# filter to 2000-01-01 : 2025-07-31, if present
+start = pd.Timestamp('2000-01-01')
+end = pd.Timestamp('2025-07-31')
+df = df.loc[(df.index >= start) & (df.index <= end)].copy()
+
+# drop rows where all important columns are NA
+df = df.dropna(subset=['gdp','regular pay','vacancies','unemployment'], how='any')
+
+print("Data loaded:", df.shape)
+display(df.head())
+
+# 2. add features
+# Vacancy-to-unemployment ratio (tightness)
+# Wage growth (YoY)
+# GDP quarterly values are in % (probably), we'll treat them as levels
+# Lags
+
+df['vac_unemp_ratio'] = df['vacancies'] / df['unemployment']
+df['regpay_yoy'] = df['regular pay'].pct_change(12) * 100  # YoY % growth in regular pay
+df['totalpay_yoy'] = df['total pay'].pct_change(12) * 100
+df['gdp_q'] = df['gdp']  # already quarter-style percent (keep name)
+
+# create lags for modelling
+for lag in [1,2,3,6,12]:
+    df[f'unemp_lag_{lag}'] = df['unemployment'].shift(lag)
+    df[f'vac_lag_{lag}'] = df['vacancies'].shift(lag)
+    df[f'gdp_lag_{lag}'] = df['gdp_q'].shift(lag)
+
+# drop initial NaNs from lags
+df = df.dropna().copy()
+print("After feature creation:", df.shape)
+
+
+# 3. Stationarity tests (ADF & KPSS)
+
+def adf_test(series, name):
+    result = adfuller(series.dropna(), autolag='AIC')
+    print(f"ADF {name}: stat={result[0]:.4f}, p={result[1]:.4f} (critical -3.43 @1%)")
+
+def kpss_test(series, name):
+    stat, p, lags, crit = kpss(series.dropna(), nlags='auto')
+    print(f"KPSS {name}: stat={stat:.4f}, p={p:.4f}")
+
+print("\n--- Stationarity tests ---")
+adf_test(df['unemployment'], 'Unemployment')
+kpss_test(df['unemployment'], 'Unemployment')
+adf_test(df['vacancies'], 'Vacancies')
+kpss_test(df['vacancies'], 'Vacancies')
+adf_test(df['gdp_q'], 'GDP %')
+kpss_test(df['gdp_q'], 'GDP %')
+
+# if non-stationary, often take first differences for VAR/Forecasting
+df['d_unemployment'] = df['unemployment'].diff()
+df['d_vacancies'] = df['vacancies'].diff()
+df['d_gdp'] = df['gdp_q'].diff()
+df = df.dropna()
+
+
+# 4. Simple OLS Beveridge curve (levels): unemployment ~ vacancies + controls
+# we include GDP and regular pay growth as controls
+
+y = df['unemployment']
+X = pd.DataFrame({
+    'vacancies': df['vacancies'],
+    'gdp': df['gdp_q'],
+    'regpay_yoy': df['regpay_yoy']
+})
+X = sm.add_constant(X)
+model = sm.OLS(y, X).fit(cov_type='HC3')  # robust se
+print("\n--- Beveridge curve OLS (levels) ---")
+print(model.summary())
+
+# interpret: negative coefficient on vacancies means more vacancies and lower unemployment (expected)
+
+
+# 5. rolling window OLS (shows how slope evolves)
+
+def rolling_ols(y, X, window):
+    idx = y.index[window-1:]
+    betas = pd.DataFrame(index=idx, columns=['const'] + X.columns.tolist())
+    for i in range(len(y)-window+1):
+        yw = y.iloc[i:i+window]
+        Xw = X.iloc[i:i+window]
+        res = sm.OLS(yw, sm.add_constant(Xw)).fit()
+        row = [res.params.get('const', np.nan)] + [res.params.get(col, np.nan) for col in X.columns]
+        betas.iloc[i] = row
+    return betas.astype(float)
+
+roll_w = 36  # 3-year rolling
+X_for_roll = X.drop(columns='const')  # function adds const
+rolling_betas = rolling_ols(y, X_for_roll, roll_w)
+
+# plot rolling vacancies coefficient
+plt.figure(figsize=(10,4))
+plt.plot(rolling_betas.index, rolling_betas['vacancies'], label='Rolling beta (vacancies)')
+plt.axhline(0, color='k', linestyle='--')
+plt.title(f'{roll_w}-month rolling coefficient on vacancies (Beveridge slope)')
+plt.legend()
+plt.show()
+
+# 6. structural break: simple chow test 
+# We'll test break at Jan 2020 and Jan 2022 and also search for best split
+
+def chow_test(y, X, break_point):
+    # break_point is datetime index label present in y.index
+    # split sample
+    mask_pre = y.index <= break_point
+    mask_post = y.index > break_point
+    y_pre, X_pre = y.loc[mask_pre], X.loc[mask_pre]
+    y_post, X_post = y.loc[mask_post], X.loc[mask_post]
+    # full model
+    res_full = sm.OLS(y, sm.add_constant(X)).fit()
+    res_pre = sm.OLS(y_pre, sm.add_constant(X_pre)).fit()
+    res_post = sm.OLS(y_post, sm.add_constant(X_post)).fit()
+    ssr_full = sum(res_full.resid**2)
+    ssr_pre = sum(res_pre.resid**2)
+    ssr_post = sum(res_post.resid**2)
+    k = X.shape[1] + 1  # parameters incl const
+    n1 = X_pre.shape[0]; n2 = X_post.shape[0]
+    chow_stat = ((ssr_full - (ssr_pre + ssr_post)) / k) / ((ssr_pre + ssr_post) / (n1 + n2 - 2*k))
+    from scipy import stats
+    p_value = 1 - stats.f.cdf(chow_stat, k, n1 + n2 - 2*k)
+    return chow_stat, p_value
+
+# cand breaks
+for date in [pd.Timestamp('2020-03-01'), pd.Timestamp('2021-01-01'), pd.Timestamp('2022-01-01')]:
+    try:
+        stat, p = chow_test(y, X.drop(columns='const'), date)
+        print(f"Chow test at {date.date()}: F={stat:.3f}, p={p:.4f}")
+    except Exception as e:
+        print("Chow test failed for", date, e)
+
+# search for most likely break (brute force)
+best = (0, None, None)  # p, date, stat
+for d in y.index[int(len(y)*0.2):int(len(y)*0.8)]:  # avoid tiny subsamples
+    try:
+        stat, p = chow_test(y, X.drop(columns='const'), d)
+        if (1-p) > best[0]:
+            best = (1-p, d, stat)
+    except Exception:
+        continue
+
+print("Best candidate break (highest 1-p):", best[1], "stat:", best[2], "score:", best[0])
+
+
+# 7. VAR model (first differences) - d_unemployment, d_vacancies, d_gdp
+# estimate VAR, check lag order, calc IRFs
+
+var_df = df[['d_unemployment','d_vacancies','d_gdp']].dropna()
+model_var = VAR(var_df)
+ic = model_var.select_order(maxlags=12)
+print("\nVAR lag order selection:\n", ic.summary())
+lag_order = ic.selected_orders['aic'] if ic.selected_orders['aic'] is not None else 3
+res_var = model_var.fit(lag_order)
+print(res_var.summary())
+
+# IRFs: response of unemployment/vacancies to a one-standard-deviation shock in GDP
+irf = res_var.irf(12)
+irf.plot(orth=False)
+plt.show()
+
+
+# 8. Forecasting - backtest SARIMAX and RandomForest for Unemployment
+# - Use last 24 months as test
+
+h = 12  # forecast horizon
+test_N = 24
+train_df = df.iloc[:-test_N].copy()
+test_df = df.iloc[-test_N:].copy()
+
+# a) SARIMAX with exogenous regressors (use GDP and vacancies as exog)
+exog_cols = ['gdp','vacancies','regular pay']
+exog_train = train_df[exog_cols]
+exog_test = test_df[exog_cols]
+
+# Fit SARIMAX on unemployment (levels)
+sarima = SARIMAX(train_df['unemployment'], order=(1,1,1), seasonal_order=(0,0,0,0), exog=exog_train, enforce_stationarity=False, enforce_invertibility=False)
+sar_res = sarima.fit(disp=False)
+print("\nSARIMAX summary:")
+print(sar_res.summary())
+
+# Forecast
+sar_fore = sar_res.get_forecast(steps=test_N, exog=exog_test)
+sar_pred = sar_fore.predicted_mean
+sar_rmse = np.sqrt(mean_squared_error(test_df['unemployment'], sar_pred))
+print(f"SARIMAX RMSE (unemployment) on last {test_N} months: {sar_rmse:.2f}")
+
+# b) RandomForest regressor (non-linear)
+# Prepare features: lags and contemporaneous exog
+def make_ml_features(df_in, lags=[1,3,6,12]):
+    Xf = pd.DataFrame(index=df_in.index)
+    for lag in lags:
+        Xf[f'unemp_lag_{lag}'] = df_in['unemployment'].shift(lag)
+        Xf[f'vac_lag_{lag}'] = df_in['vacancies'].shift(lag)
+        Xf[f'gdp_lag_{lag}'] = df_in['gdp'].shift(lag)
+    # contemporaneous exog
+    Xf['gdp'] = df_in['gdp']
+    Xf['vacancies'] = df_in['vacancies']
+    Xf['regpay_yoy'] = df_in['regpay_yoy']
+    Xf = Xf.dropna()
+    return Xf
+
+X_all = make_ml_features(df)
+y_all = df['unemployment'].loc[X_all.index]
+
+# Align train/test
+X_train = X_all.loc[train_df.index.intersection(X_all.index)]
+y_train = y_all.loc[X_train.index]
+X_test = X_all.loc[test_df.index.intersection(X_all.index)]
+y_test = y_all.loc[X_test.index]
+
+# Standardize features
+scaler = StandardScaler()
+X_train_s = scaler.fit_transform(X_train)
+X_test_s = scaler.transform(X_test)
+
+rf = RandomForestRegressor(n_estimators=200, random_state=42, max_depth=8)
+rf.fit(X_train_s, y_train)
+rf_pred = rf.predict(X_test_s)
+rf_rmse = np.sqrt(mean_squared_error(y_test, rf_pred))
+print(f"RandomForest RMSE (unemployment) on last {len(y_test)} months: {rf_rmse:.2f}")
+
+# Plot forecasts vs actual (SARIMAX and RF)
+plt.figure(figsize=(10,4))
+plt.plot(test_df.index, test_df['unemployment'], label='Actual', marker='o')
+plt.plot(test_df.index, sar_pred, label='SARIMAX forecast', marker='s')
+plt.plot(X_test.index, rf_pred, label='RandomForest forecast', marker='^')
+plt.legend()
+plt.title('Out-of-sample unemployment forecast comparison')
+plt.show()
+
+
+# 9. Diagnostics & evidence summary
+# - Vacancy-to-unemployment ratio trend
+# - Rolling Beveridge slope falling?
+# - Structural break p-values
+# - Forecasts show outlook
+
+# Plot vacancy-to-unemployment ratio
+plt.figure(figsize=(10,3))
+plt.plot(df.index, df['vac_unemp_ratio'], color='purple')
+plt.title('Vacancy-to-Unemployment Ratio (vacancies per unemployed)')
+plt.axhline(df['vac_unemp_ratio'].mean(), color='k', ls='--', label='Mean')
+plt.legend()
+plt.show()
+
+# Recent values and change
+recent = df.iloc[-12:].mean()
+print("\nRecent 12-month averages (most recent year):")
+print(recent[['vacancies','unemployment','gdp','regpay_yoy','vac_unemp_ratio']])
+
+# Rolling slope final value
+final_slope = rolling_betas['vacancies'].iloc[-1]
+print(f"\nFinal rolling Beveridge slope (vacancies): {final_slope:.4f}")
+
+# Structural break best candidate
+print("\nBest structural break candidate:", best[1], "score:", best[0])
+
+# forecast interpretation
+print(f"\nSARIMAX RMSE: {sar_rmse:.1f}; RandomForest RMSE: {rf_rmse:.1f}")
+print("If forecasts project rising unemployment or falling vacancies, that supports the claim job market is weak.")
+
+
+# 10. Save key outputs
+
+df.to_excel('macrouk_features_for_analysis.xlsx')
+rolling_betas.to_csv('rolling_beveridge_betas.csv')
+# Save forecasts
+out_fore = pd.DataFrame({
+    'actual_unemployment': test_df['unemployment'],
+    'sarimax_pred': sar_pred,
+    'rf_pred': pd.Series(rf_pred, index=X_test.index)
+})
+out_fore.to_excel('unemployment_out_of_sample_forecasts.xlsx')
+
+print("\nSaved outputs: macrouk_features_for_analysis.xlsx, rolling_beveridge_betas.csv, unemployment_out_of_sample_forecasts.xlsx")
+
+
+# 11. Short guide/dashboard for interpretation 
+
+print(" Quick macro summary ")
+print("1) Vacancy-to-unemployment ratio shows labour market tightness. A falling ratio means fewer vacancies per unemployed person -> harder to find jobs.")
+print("2) If rolling Beveridge slope (vacancies coefficient) has weakened (closer to zero), vacancies have less impact on reducing unemployment - structural deterioration.")
+print("3) Structural break test (Chow) indicates whether post-2020 behaviour is statistically different. Low p-value => significant break.")
+print("4) VAR IRFs show how GDP shocks affect vacancies/unemployment over the next year(s). Weak responses indicate muted labour demand reaction.")
+print("5) Forecasts (SARIMAX and RandomForest) give an outlook: if forecasts show rising unemployment / falling vacancies -> evidence job market remains weak.")
