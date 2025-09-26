@@ -1,0 +1,75 @@
+# initial setup
+
+import pandas as pd
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+
+# data load
+file = 'macroukemployment.xlsx'
+df = pd.read_excel(file, sheet_name='Sheet1')
+
+# ensure data is correct
+df['Date'] = pd.to_datetime(df['Date'], dayfirst=True)
+
+# Convert vacancies and unemployment from '000s to actual numbers
+df['Vacancies'] = df['vacancies'] * 1000
+df['Unemployment'] = df['unemployment'] * 1000
+
+# figure i specifics
+fig = make_subplots(specs=[[{"secondary_y": True}]])
+
+# GDP (primary y-axis)
+fig.add_trace(go.Scatter(
+    x=df['Date'], y=df['gdp'], 
+    mode='lines+markers', name='GDP (%)',
+    line=dict(color='royalblue')
+), secondary_y=False)
+
+# Labour market: vacancies (secondary y-axis)
+fig.add_trace(go.Scatter(
+    x=df['Date'], y=df['Vacancies'],
+    mode='lines+markers', name='Vacancies',
+    line=dict(color='green')
+), secondary_y=True)
+
+# Labour market: unemployment (secondary y-axis)
+fig.add_trace(go.Scatter(
+    x=df['Date'], y=df['Unemployment'],
+    mode='lines+markers', name='Unemployment',
+    line=dict(color='red')
+), secondary_y=True)
+
+# recession indicator 
+
+# Define recessions: GDP growth < 0 for at least 2 consecutive quarters
+# Simple heuristic for demo purposes
+df['GDP_neg'] = df['gdp'] < 0
+
+for i in range(len(df)-1):
+    if df['GDP_neg'].iloc[i] and df['GDP_neg'].iloc[i+1]:
+        start = df['Date'].iloc[i]
+        end = df['Date'].iloc[i+1]
+        fig.add_vrect(x0=start, x1=end,
+                      fillcolor="LightSalmon", opacity=0.3, line_width=0)
+
+# better layout
+fig.update_layout(
+    title="UK Macro Indicators & Recession Periods",
+    xaxis_title="Date",
+    yaxis=dict(
+        title=dict(text="GDP (%)", font=dict(color="royalblue")),
+        tickfont=dict(color="royalblue")
+    ),
+    yaxis2=dict(
+        title=dict(text="Vacancies / Unemployment"),
+        overlaying='y', side='right',
+        tickfont=dict(color="black")
+    ),
+    template='plotly_white',
+    hovermode='x unified'
+)
+
+# final proto 
+
+fig.show()
+
