@@ -1,0 +1,71 @@
+# initial setup
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+
+# data
+file = 'macroukemployment.xlsx'
+df = pd.read_excel(file, sheet_name='Sheet1')
+
+# ensure dates
+df['Date'] = pd.to_datetime(df['Date'], dayfirst=True)
+
+# Convert vacancies/unemployment to real numbers
+df['Vacancies'] = df['vacancies'] * 1000
+df['Unemployment'] = df['unemployment'] * 1000
+
+# Calculate total pay growth (YoY %)
+df['Total_Pay_YoY'] = df['total pay'].pct_change(12) * 100
+df['Regular_Pay_YoY'] = df['regular pay'].pct_change(12) * 100
+
+# vacancy-to-unemployment ratio
+df['Vac_Unemp_Ratio'] = df['Vacancies'] / df['Unemployment']
+
+# illustrates gdp over time w recession
+
+fig1 = go.Figure()
+fig1.add_trace(go.Scatter(x=df['Date'], y=df['gdp'], mode='lines+markers', name='GDP (%)', line=dict(color='royalblue')))
+
+# Simple recession shading: 2 consecutive quarters negative GDP
+df['GDP_neg'] = df['gdp'] < 0
+for i in range(len(df)-1):
+    if df['GDP_neg'].iloc[i] and df['GDP_neg'].iloc[i+1]:
+        fig1.add_vrect(x0=df['Date'].iloc[i], x1=df['Date'].iloc[i+1],
+                       fillcolor="LightSalmon", opacity=0.3, line_width=0)
+
+fig1.update_layout(title="UK GDP Over Time & Recession Periods", xaxis_title="Date", yaxis_title="GDP (%)", template='plotly_white')
+fig1.show()
+
+# vacancies v unemployment rate
+
+fig2 = go.Figure()
+fig2.add_trace(go.Scatter(x=df['Date'], y=df['Vacancies'], mode='lines+markers', name='Vacancies', line=dict(color='green')))
+fig2.add_trace(go.Scatter(x=df['Date'], y=df['Unemployment'], mode='lines+markers', name='Unemployment', line=dict(color='red')))
+fig2.update_layout(title="UK Labour Market: Vacancies vs Unemployment", xaxis_title="Date", yaxis_title="Count", template='plotly_white')
+fig2.show()
+
+# vacancy-to-unemployment ratio
+
+fig3 = px.line(df, x='Date', y='Vac_Unemp_Ratio', title="Vacancy-to-Unemployment Ratio (Labour Market Tightness)", labels={'Vac_Unemp_Ratio':'Vacancies per Unemployed'}, template='plotly_white')
+fig3.show()
+
+
+# 5. wage growth vs unemployment (Phillips Curve estimate)
+
+# remove n/a rows from pct_change
+phillips_df = df.dropna(subset=['Total_Pay_YoY', 'Unemployment'])
+
+fig4 = px.scatter(phillips_df, x='Unemployment', y='Total_Pay_YoY',
+                  title="Phillips Curve: Unemployment vs Total Pay Growth",
+                  labels={'Unemployment':'Unemployed (Count)', 'Total_Pay_YoY':'Total Pay YoY Growth (%)'},
+                  trendline="ols", template='plotly_white')
+fig4.show()
+
+
+# 6. wages over time
+
+fig5 = go.Figure()
+fig5.add_trace(go.Scatter(x=df['Date'], y=df['total pay'], mode='lines', name='Total Pay', line=dict(color='blue')))
+fig5.add_trace(go.Scatter(x=df['Date'], y=df['regular pay'], mode='lines', name='Regular Pay', line=dict(color='orange')))
+fig5.update_layout(title="UK Average Pay Over Time", xaxis_title="Date", yaxis_title="GBP", template='plotly_white')
+fig5.show()
